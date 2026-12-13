@@ -603,31 +603,97 @@ function stopCleanupTimer() {
   }
 }
 
-function getSymbolBase(symbol) {
-  const text = String(symbol || "").trim().toUpperCase();
-  const compactMatch = text.match(/^([A-Z]+)/);
-  return compactMatch ? compactMatch[1] : text;
+function normalizeSignalSymbol(symbol) {
+  return String(symbol || "").trim().toUpperCase().replace(/[^A-Z0-9]/g, "");
 }
 
-async function closePositionOnSignal(symbol, signalSide) {
-  const baseSymbol = getSymbolBase(symbol);
-  let closedCount = 0;
+function isSameInstrument(signalSymbol, position) {
+  const { findInstrument } = require("./instrumentStore");
+  const signalInstrument = findInstrument(signalSymbol)?.instrument_key;
+  const positionInstrument = findInstrument(position.tradingSymbol)?.instrument_key;
 
-  for (const [orderId, position] of activePositions) {
-    if (position.status !== "MONITORING") continue;
+  if (signalInstrument && positionInstrument) {
+    return signalInstrument === positionInstrument;
+  }
 
-    const positionBase = getSymbolBase(position.tradingSymbol);
-    const expectedClosingSide = position.side === "BUY" ? "SELL" : "BUY";
-    const hasUnconfiguredExit = position.targetPoints === null || position.stopLossPoints === null;
+  return normalizeSignalSymbol(signalSymbol) === normalizeSignalSymbol(position.tradingSymbol);
+}
 
-    if (
-      positionBase === baseSymbol &&
-      String(signalSide).trim().toUpperCase() === expectedClosingSide &&
-      hasUnconfiguredExit
-    ) {
+async function preparePositionForSignal(order) {
+  const signalSide = String(order?.transaction_type || "").trim().toUpperCase();
+  if (!["BUY", "SELL"].includes(signalSide)) {
+    throw new Error("Cannot prepare an active position for an invalid signal side");
+  }
+
+  const matchingPositions = Array.from(activePositions.entries())
+    .filter(([, position]) =>
+      ["MONITORING", "BOOKING"].includes(position.status) &&
+      isSameInstrument(order.TS, position)
+    );
+
+  if (matchingPositions.some(([, position]) => position.status === "BOOKING")) {
+    throw new Error(`An exit is already in progress for ${order.TS}`);
+  }
+
+  const sameSidePosition = matchingPositions.find(([, position]) => position.side === signalSide);
+  if (sameSidePosition) return "SAME_SIDE";
+
+  const oppositePositions = matchingPositions.filter(([, position]) => position.side !== signalSide);
+  if (oppositePositions.length === 0) return "NO_POSITION";
+
+  const { placeOrder } = require("./orderService");
+  const { syncSpecificOrder } = require("./syncService");
+
+  for (const [orderId, position] of oppositePositions) {
+    position.status = "BOOKING";
+    activePositions.set(orderId, position);
+
+    try {
+      const closeOrder = {
+        TS: position.tradingSymbol,
+        quantity: position.orderQuantity,
+        transaction_type: position.side === "BUY" ? "SELL" : "BUY",
+        order_type: "MARKET",
+        product: "NRML",
+        validity: "DAY",
+        skipProfitBooking: true,
+        bypassDuplicateOrderChecks: true
+      };
+      const result = await placeOrder(closeOrder);
+      const closeOrderId = result?.data?.data?.order_id || result?.data?.order_id;
+
+      if (!closeOrderId) {
+        throw new Error(`Broker did not return an order ID while closing ${orderId}`);
+      }
+
+      let closeFilled = false;
+      for (let attempt = 0; attempt < 10; attempt++) {
+        const syncedOrder = await syncSpecificOrder(closeOrderId);
+        const filledQuantity = Number(syncedOrder?.filled_qty);
+        if (
+          syncedOrder?.status === "CLOSED" &&
+          Number.isFinite(filledQuantity) &&
+          filledQuantity >= position.orderQuantity
+        ) {
+          closeFilled = true;
+          break;
+        }
+
+        if (["CANCELLED", "FAILED"].includes(syncedOrder?.status)) {
+          throw new Error(`Closing order ${closeOrderId} ended with status ${syncedOrder.status}`);
+        }
+
+        if (attempt < 9) await new Promise((resolve) => setTimeout(resolve, 1000));
+      }
+
+      if (!closeFilled) {
+        throw new Error(`Closing order ${closeOrderId} did not fill the full position quantity`);
+      }
+
       position.status = "BOOKED";
       position.bookedAt = new Date();
       position.exitReason = "SIGNAL";
+      position.exitOrderId = closeOrderId;
       activePositions.set(orderId, position);
 
       await Trade.updateOne(
@@ -638,7 +704,7 @@ async function closePositionOnSignal(symbol, signalSide) {
           target_price: position.targetPrice,
           stop_loss_price: position.stopLossPrice,
           pnl: null,
-          exit_time: new Date(),
+          exit_time: position.bookedAt,
           profit_booked: false,
           exit_reason: "SIGNAL"
         }
@@ -656,13 +722,21 @@ async function closePositionOnSignal(symbol, signalSide) {
           quantity: position.quantity
         });
       }
-
-      closedCount++;
-      console.log(`✅ Closed position ${orderId} from opposite webhook signal`);
+    } catch (err) {
+      position.status = "FAILED";
+      activePositions.set(orderId, position);
+      await Trade.updateOne(
+        { orderId },
+        {
+          profit_booking_status: "FAILED",
+          exit_reason: "SIGNAL_CLOSE_FAILED"
+        }
+      );
+      throw err;
     }
   }
 
-  return closedCount;
+  return "REVERSED";
 }
 
 module.exports = {
@@ -675,7 +749,7 @@ module.exports = {
   clearBookedPositions,
   startCleanupTimer,
   stopCleanupTimer,
-  closePositionOnSignal,
+  preparePositionForSignal,
   reconcileBrokerPositions,
   activePositions
 };

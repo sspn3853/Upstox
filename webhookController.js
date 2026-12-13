@@ -115,10 +115,17 @@ async function handleWebhook(req, res) {
 
       console.log("📤 Final Order:", order);
 
-      await placeOrder(order);
+      const { preparePositionForSignal } = require("./profitBooking");
+      const positionAction = await preparePositionForSignal(order);
+      if (positionAction === "SAME_SIDE") {
+        console.log(`⏭️ Same-side signal ignored for active position: ${order.TS}`);
+        continue;
+      }
 
-      const { closePositionOnSignal } = require("./profitBooking");
-      await closePositionOnSignal(order.TS, order.transaction_type);
+      await placeOrder({
+        ...order,
+        ...(positionAction === "REVERSED" ? { bypassDuplicateOrderChecks: true } : {})
+      });
     }
 
     res.send("✅ Signal processed");

@@ -105,7 +105,7 @@ async function placeOrder(order) {
       throw new Error("Symbol missing");
     }
 
-    if (await hasRecentOpenOrder(order)) {
+    if (!order.bypassDuplicateOrderChecks && await hasRecentOpenOrder(order)) {
       throw new Error(`Duplicate order request rejected: same open order already exists within ${DUPLICATE_ORDER_WINDOW_MS / 1000} seconds`);
     }
 
@@ -223,10 +223,10 @@ async function placeOrder(order) {
 
     const finalQty = calculateOrderQuantity(quantity, lotSize, exchange);
 
-    if (isDuplicateOrderRequest(order)) {
+    if (!order.bypassDuplicateOrderChecks && isDuplicateOrderRequest(order)) {
       throw new Error(`Duplicate order request rejected: same order was placed within ${DUPLICATE_ORDER_WINDOW_MS / 1000} seconds`);
     }
-    duplicateReserved = true;
+    duplicateReserved = !order.bypassDuplicateOrderChecks;
 
     console.log(
       `📦 Lot Size: ${lotSize} | Input Qty: ${quantity} | Final Qty: ${finalQty}`
