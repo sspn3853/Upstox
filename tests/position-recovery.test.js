@@ -1,8 +1,12 @@
 const assert = require("assert");
+const axios = require("axios");
+const tokenManager = require("../tokenManager");
 const Trade = require("../models/Trade");
 const profitBooking = require("../profitBooking");
 
 const originalTableName = Trade.tableName;
+const originalGet = axios.get;
+const originalGetAccessToken = tokenManager.getAccessToken;
 
 async function run() {
   Trade.tableName = "position_recovery_test";
@@ -37,6 +41,87 @@ async function run() {
   profitBooking.activePositions.clear();
   await profitBooking.restoreActivePositions();
   assert.strictEqual(profitBooking.activePositions.has("RECOVERY-OPEN-1"), false);
+
+  const manualTrade = await Trade.create({
+    orderId: "MANUAL-CLOSE-1",
+    instrument: "NSE_FO|TEST",
+    trading_symbol: "TEST FUT",
+    exchange: "NFO",
+    side: "BUY",
+    quantity: 3,
+    requested_quantity: 3,
+    filled_qty: 3,
+    entry_price: 100,
+    status: "OPEN",
+    profit_booking_status: "MONITORING"
+  });
+  await profitBooking.registerPosition(manualTrade);
+
+  let brokerPositionRequests = 0;
+  tokenManager.getAccessToken = () => "test-access-token";
+  axios.get = async (url) => {
+    assert.strictEqual(url, "https://api.upstox.com/v2/portfolio/short-term-positions");
+    brokerPositionRequests++;
+    return { data: { data: [] } };
+  };
+
+  await profitBooking.checkAndBookProfits();
+
+  const manuallyClosed = profitBooking.activePositions.get("MANUAL-CLOSE-1");
+  assert.strictEqual(brokerPositionRequests, 1);
+  assert.strictEqual(manuallyClosed.status, "BOOKED");
+  assert.strictEqual(manuallyClosed.exitReason, "MANUAL");
+  const manualTradeRecord = await Trade.findOne({ orderId: "MANUAL-CLOSE-1" });
+  assert.strictEqual(manualTradeRecord.exit_reason, "MANUAL");
+  assert.strictEqual(manualTradeRecord.status, "CLOSED");
+
+  const unavailableTrade = await Trade.create({
+    orderId: "UNAVAILABLE-LTP-1",
+    instrument: "NSE_FO|UNAVAILABLE",
+    trading_symbol: "UNAVAILABLE FUT",
+    exchange: "NFO",
+    side: "BUY",
+    quantity: 2,
+    requested_quantity: 2,
+    filled_qty: 2,
+    entry_price: 100,
+    target_points: 10,
+    stop_loss_points: 5,
+    status: "OPEN",
+    profit_booking_status: "MONITORING"
+  });
+  await profitBooking.registerPosition(unavailableTrade);
+
+  let ltpRequests = 0;
+  axios.get = async (url) => {
+    if (url.includes("short-term-positions")) {
+      return {
+        data: {
+          data: [{
+            instrument_token: "NSE_FO|UNAVAILABLE",
+            trading_symbol: "UNAVAILABLE FUT",
+            quantity: 2
+          }]
+        }
+      };
+    }
+
+    ltpRequests++;
+    return { data: { data: {} } };
+  };
+
+  await profitBooking.checkAndBookProfits();
+  await profitBooking.checkAndBookProfits();
+
+  assert.strictEqual(ltpRequests, 1, "an unavailable instrument should not be queried repeatedly");
+  assert.strictEqual(
+    profitBooking.activePositions.get("UNAVAILABLE-LTP-1").ltpUnavailable,
+    true
+  );
+  assert.strictEqual(
+    (await Trade.findOne({ orderId: "UNAVAILABLE-LTP-1" })).ltp_unavailable,
+    true
+  );
 }
 
 run()
@@ -49,4 +134,6 @@ run()
     profitBooking.activePositions.clear();
     await Trade.clearAll();
     Trade.tableName = originalTableName;
+    axios.get = originalGet;
+    tokenManager.getAccessToken = originalGetAccessToken;
   });

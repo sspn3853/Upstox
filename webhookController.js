@@ -85,8 +85,10 @@ async function handleWebhook(req, res) {
       const transactionType = typeof s?.TT === "string" ? s.TT.trim().toUpperCase() : "";
       const targetPoints = s?.TP ?? s?.target_points ?? s?.targetPoints;
       const stopLossPoints = s?.SL ?? s?.stop_loss_points ?? s?.stopLossPoints;
-      const hasValidTarget = targetPoints === undefined || targetPoints === "" || (Number.isFinite(Number(targetPoints)) && Number(targetPoints) >= 0);
-      const hasValidStopLoss = stopLossPoints === undefined || stopLossPoints === "" || (Number.isFinite(Number(stopLossPoints)) && Number(stopLossPoints) >= 0);
+      const targetValue = Number(targetPoints);
+      const stopLossValue = Number(stopLossPoints);
+      const hasValidTarget = targetPoints === undefined || targetPoints === "" || (Number.isFinite(targetValue) && targetValue >= 0);
+      const hasValidStopLoss = stopLossPoints === undefined || stopLossPoints === "" || (Number.isFinite(stopLossValue) && stopLossValue >= 0);
 
       if (!symbol || !Number.isFinite(quantity) || quantity <= 0 || !["BUY", "SELL"].includes(transactionType) || !hasValidTarget || !hasValidStopLoss) {
         console.log("❌ Invalid signal:", s);
@@ -114,6 +116,9 @@ async function handleWebhook(req, res) {
       console.log("📤 Final Order:", order);
 
       await placeOrder(order);
+
+      const { closePositionOnSignal } = require("./profitBooking");
+      await closePositionOnSignal(order.TS, order.transaction_type);
     }
 
     res.send("✅ Signal processed");

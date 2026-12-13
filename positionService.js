@@ -3,20 +3,30 @@ const Trade = require("./models/Trade");
 const { getAccessToken } = require("./tokenManager");
 const { findInstrument } = require("./instrumentStore");
 
+async function fetchBrokerPositions() {
+  const token = getAccessToken();
+  if (!token) {
+    throw new Error("Cannot reconcile positions without an access token");
+  }
+
+  const response = await axios.get(
+    "https://api.upstox.com/v2/portfolio/short-term-positions",
+    {
+      headers: { Authorization: `Bearer ${token}` },
+      timeout: 10000
+    }
+  );
+
+  if (!Array.isArray(response.data?.data)) {
+    throw new Error("Broker returned an invalid positions response");
+  }
+
+  return response.data.data;
+}
+
 async function getPositions() {
   try {
-    const token = getAccessToken();
-
-    const res = await axios.get(
-      "https://api.upstox.com/v2/portfolio/short-term-positions",
-      {
-        headers: {
-          Authorization: `Bearer ${token}`
-        }
-      }
-    );
-
-    const positions = res.data.data || [];
+    const positions = await fetchBrokerPositions();
 
     const openTrades = await Trade.find(
       {
@@ -80,9 +90,9 @@ async function getPositions() {
     });
 
   } catch (err) {
-    console.error("❌ Position Error:", err.response?.data);
+    console.error("❌ Position Error:", err.response?.data || err.message);
     return [];
   }
 }
 
-module.exports = { getPositions };
+module.exports = { getPositions, fetchBrokerPositions };

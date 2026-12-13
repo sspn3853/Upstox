@@ -6,12 +6,12 @@ const syncInstruments = require("./syncInstruments");
 // ==============================
 const DATA_DIR = path.join(__dirname, "data");
 const FILE_PATH = path.join(DATA_DIR, "instruments.csv");
-const WEEKLY_SYNC_INTERVAL_MS = 7 * 24 * 60 * 60 * 1000;
+const DAILY_SYNC_INTERVAL_MS = 24 * 60 * 60 * 1000;
 const SYNC_RETRY_INTERVAL_MS = 24 * 60 * 60 * 1000;
 
 let instrumentCache = null;
-let weeklySyncTimer = null;
-let weeklySyncStopped = true;
+let dailySyncTimer = null;
+let dailySyncStopped = true;
 
 // ==============================
 function normalize(str) {
@@ -41,14 +41,12 @@ async function ensureLocalFile(forceRefresh = false) {
 
       if (forceRefresh) {
         console.log("🔄 Forced refresh requested for instrument CSV...");
-      } else if (diffDays < 7) {
-        console.log("📁 Instrument CSV already exists (Updated < 7 days ago)");
+      } else if (diffDays < 1) {
+        console.log("📁 Instrument CSV already exists (Updated < 24 hours ago)");
         return true;
       } else {
         console.log(
-          `⚠️ Instrument CSV is older than 7 days (${Math.floor(
-            diffDays
-          )} days old). Refreshing...`
+          `⚠️ Instrument CSV is at least 24 hours old (${Math.floor(diffDays * 24)} hours old). Refreshing...`
         );
       }
     } else {
@@ -68,46 +66,46 @@ async function ensureLocalFile(forceRefresh = false) {
   }
 }
 
-function startWeeklyInstrumentSync(
+function startDailyInstrumentSync(
   sync = () => ensureLocalFile(true),
-  intervalMs = WEEKLY_SYNC_INTERVAL_MS
+  intervalMs = DAILY_SYNC_INTERVAL_MS
 ) {
-  if (weeklySyncTimer || !weeklySyncStopped) return weeklySyncTimer;
+  if (dailySyncTimer || !dailySyncStopped) return dailySyncTimer;
 
-  weeklySyncStopped = false;
+  dailySyncStopped = false;
 
   const scheduleNext = (delay) => {
-    weeklySyncTimer = setTimeout(runSync, delay);
-    weeklySyncTimer.unref?.();
+    dailySyncTimer = setTimeout(runSync, delay);
+    dailySyncTimer.unref?.();
   };
 
   const runSync = async () => {
-    weeklySyncTimer = null;
+    dailySyncTimer = null;
     let succeeded = false;
 
     try {
       succeeded = await sync();
     } catch (err) {
-      console.error("❌ Weekly instrument sync failed:", err.message);
+      console.error("❌ Daily instrument sync failed:", err.message);
     }
 
-    if (!weeklySyncStopped) {
+    if (!dailySyncStopped) {
       scheduleNext(succeeded ? intervalMs : SYNC_RETRY_INTERVAL_MS);
     }
   };
 
   scheduleNext(getInitialSyncDelay(intervalMs));
-  return weeklySyncTimer;
+  return dailySyncTimer;
 }
 
-function stopWeeklyInstrumentSync() {
-  weeklySyncStopped = true;
-  if (weeklySyncTimer) clearTimeout(weeklySyncTimer);
-  weeklySyncTimer = null;
+function stopDailyInstrumentSync() {
+  dailySyncStopped = true;
+  if (dailySyncTimer) clearTimeout(dailySyncTimer);
+  dailySyncTimer = null;
 }
 
 function getInitialSyncDelay(intervalMs) {
-  if (intervalMs !== WEEKLY_SYNC_INTERVAL_MS || !fs.existsSync(FILE_PATH)) {
+  if (intervalMs !== DAILY_SYNC_INTERVAL_MS || !fs.existsSync(FILE_PATH)) {
     return intervalMs;
   }
 
@@ -397,8 +395,8 @@ function findInstrument(symbol) {
 // ==============================
 module.exports = {
   ensureLocalFile,
-  startWeeklyInstrumentSync,
-  stopWeeklyInstrumentSync,
+  startDailyInstrumentSync,
+  stopDailyInstrumentSync,
   loadInstrumentCache,
   findInstrument,
   findOptionByContractMonth,

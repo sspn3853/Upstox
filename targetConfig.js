@@ -25,12 +25,7 @@ const TARGET_POINTS = {
 // 🔍 GET TARGET FOR SYMBOL
 // ==============================
 function getTargetPoints(symbol) {
-  if (!symbol) return null;
-  
-  // Extract base symbol (without expiry/strike info)
-  const baseSymbol = symbol.split(" ")[0];
-  
-  return TARGET_POINTS[baseSymbol] || 50; // Default 50 if not found
+  return null;
 }
 
 // ==============================

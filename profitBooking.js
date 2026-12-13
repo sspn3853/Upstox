@@ -1,6 +1,5 @@
 const axios = require("axios");
 const { getAccessToken } = require("./tokenManager");
-const { getTargetPoints } = require("./targetConfig");
 const Trade = require("./models/Trade");
 
 const MAX_LTP_STALE_MS = Number(process.env.MAX_LTP_STALE_MS || 30000);
@@ -21,12 +20,11 @@ async function registerPosition(trade) {
     }
 
     const tradingSymbol = trade.trading_symbol || trade.instrument;
-    const baseSymbol = tradingSymbol.split(" ")[0];
     const configuredTargetPoints = Number(trade.target_points);
     const configuredStopLossPoints = Number(trade.stop_loss_points);
     const targetPoints = Number.isFinite(configuredTargetPoints) && configuredTargetPoints > 0
       ? configuredTargetPoints
-      : getTargetPoints(baseSymbol);
+      : null;
     const stopLossPoints = Number.isFinite(configuredStopLossPoints) && configuredStopLossPoints > 0
       ? configuredStopLossPoints
       : null;
@@ -46,23 +44,25 @@ async function registerPosition(trade) {
       return;
     }
 
-    // Calculate target price based on side
-    let targetPrice;
-    if (trade.side === "BUY") {
-      targetPrice = entryPrice + targetPoints;
-    } else { // SELL
-      targetPrice = entryPrice - targetPoints;
+    // Calculate target price based on side when TP is available
+    let targetPrice = null;
+    if (targetPoints !== null) {
+      if (trade.side === "BUY") {
+        targetPrice = entryPrice + targetPoints;
+      } else {
+        targetPrice = entryPrice - targetPoints;
+      }
     }
 
     // Normalize for safety
-    targetPrice = Number(targetPrice);
-    if (!Number.isFinite(targetPrice)) {
+    if (targetPrice !== null) targetPrice = Number(targetPrice);
+    if (targetPrice !== null && !Number.isFinite(targetPrice)) {
       console.error(`❌ Target price is not a finite number for ${trade.orderId}`);
       return;
     }
 
     // ✅ Validate target price is also valid
-    if (!Number.isFinite(targetPrice) || targetPrice <= 0) {
+    if (targetPrice !== null && (!Number.isFinite(targetPrice) || targetPrice <= 0)) {
       console.error(`❌ Invalid target price calculated: ${targetPrice}`);
       return;
     }
@@ -91,6 +91,7 @@ async function registerPosition(trade) {
       targetPoints: targetPoints,
       stopLossPrice,
       stopLossPoints,
+      ltpUnavailable: trade.ltp_unavailable === true,
       lastLtpAt: null,
       registeredAt: new Date(),
       status: "MONITORING", // MONITORING, BOOKED, FAILED
@@ -136,11 +137,15 @@ async function getLTP(instrumentToken, exchange) {
     
     if (!token) {
       console.error("❌ No access token for LTP fetch");
-      return null;
+      return { ltp: null, instrumentUnavailable: false };
     }
 
     // ✅ Handle instrument_key format: could be "NSE_EQ|INE731H01025" or "INE731H01025"
-    let key = instrumentToken;
+    let key = String(instrumentToken || "").trim();
+    if (!key) {
+      return { ltp: null, instrumentUnavailable: true };
+    }
+
     if (!key.includes(":") && !key.includes("|")) {
       // If it's just the ISIN code, prepend exchange
       key = `${exchange}_EQ|${key}`;
@@ -163,19 +168,25 @@ async function getLTP(instrumentToken, exchange) {
       }
     );
 
-    if (res.data && res.data.data) {
-      const ltpData = Object.values(res.data.data)[0];
-      const ltp = ltpData?.last_price || null;
-      if (ltp) {
-        console.log(`💹 LTP: ${ltp}`);
-      }
-      return ltp;
+    const quotes = res.data?.data;
+    if (!quotes || typeof quotes !== "object" || Object.keys(quotes).length === 0) {
+      return { ltp: null, instrumentUnavailable: true };
     }
 
-    return null;
+    const ltpData = Object.values(quotes)[0];
+    const ltp = Number(ltpData?.last_price);
+    if (!Number.isFinite(ltp) || ltp <= 0) {
+      return { ltp: null, instrumentUnavailable: true };
+    }
+
+    console.log(`💹 LTP: ${ltp}`);
+    return { ltp, instrumentUnavailable: false };
   } catch (err) {
     console.error("❌ LTP Fetch Error:", err.response?.data?.errors || err.message);
-    return null;
+    return {
+      ltp: null,
+      instrumentUnavailable: err.response?.status === 400
+    };
   }
 }
 
@@ -277,13 +288,121 @@ async function restoreActivePositions() {
   return trades.length;
 }
 
+function normalizeInstrument(value) {
+  return String(value || "").trim().toUpperCase().replace(/[\s:_|.-]/g, "");
+}
+
+function getBrokerPositionQuantity(position) {
+  const quantity = Number(position.net_quantity ?? position.quantity);
+  if (!Number.isFinite(quantity)) {
+    throw new Error("Broker position is missing a valid net quantity");
+  }
+  return quantity;
+}
+
+async function reconcileBrokerPositions() {
+  const { fetchBrokerPositions } = require("./positionService");
+  const brokerPositions = await fetchBrokerPositions();
+  const quantitiesByInstrument = new Map();
+
+  for (const brokerPosition of brokerPositions) {
+    const instrument = normalizeInstrument(
+      brokerPosition.instrument_token || brokerPosition.instrument_key
+    );
+    const symbol = normalizeInstrument(brokerPosition.trading_symbol);
+    const quantity = getBrokerPositionQuantity(brokerPosition);
+
+    if (!instrument && !symbol) {
+      if (quantity !== 0) {
+        throw new Error("Broker returned a non-zero position without an instrument identifier");
+      }
+      continue;
+    }
+
+    for (const key of [instrument, symbol].filter(Boolean)) {
+      quantitiesByInstrument.set(
+        key,
+        (quantitiesByInstrument.get(key) || 0) + quantity
+      );
+    }
+  }
+
+  for (const [orderId, position] of activePositions) {
+    if (position.status !== "MONITORING") continue;
+
+    const keys = [
+      normalizeInstrument(position.instrument),
+      normalizeInstrument(position.tradingSymbol)
+    ].filter(Boolean);
+    const matchedQuantity = keys
+      .map((key) => quantitiesByInstrument.get(key))
+      .find((quantity) => quantity !== undefined);
+    const brokerQuantity = matchedQuantity === undefined ? 0 : matchedQuantity;
+    const expectedSign = position.side === "BUY" ? 1 : -1;
+    const remainingQuantity = Math.max(0, brokerQuantity * expectedSign);
+
+    if (remainingQuantity === 0) {
+      position.status = "BOOKED";
+      position.exitReason = "MANUAL";
+      position.bookedAt = new Date();
+      activePositions.set(orderId, position);
+
+      await Trade.updateOne(
+        { orderId },
+        {
+          status: "CLOSED",
+          profit_booking_status: "BOOKED",
+          pnl: null,
+          exit_time: position.bookedAt,
+          profit_booked: false,
+          exit_reason: "MANUAL"
+        }
+      );
+
+      if (global.io) {
+        global.io.emit("profit_booked", {
+          orderId,
+          instrument: position.instrument,
+          entryPrice: position.entryPrice,
+          targetPrice: position.targetPrice,
+          points: null,
+          exitReason: "MANUAL",
+          side: position.side,
+          quantity: position.quantity
+        });
+      }
+
+      console.log(`✅ Broker position is flat; stopped monitoring ${orderId} (manual close)`);
+      continue;
+    }
+
+    if (remainingQuantity < position.orderQuantity) {
+      position.orderQuantity = remainingQuantity;
+      position.quantity = remainingQuantity;
+      activePositions.set(orderId, position);
+    }
+  }
+}
+
 // ==============================
 // 🔍 CHECK ALL POSITIONS (MAIN MONITORING LOOP)
 // ==============================
+let isProfitCheckRunning = false;
+
 async function checkAndBookProfits() {
+  if (isProfitCheckRunning) return;
+  isProfitCheckRunning = true;
+
   try {
     if (activePositions.size === 0) {
       return; // No active positions
+    }
+
+    try {
+      await reconcileBrokerPositions();
+    } catch (err) {
+      console.error("❌ Broker position reconciliation failed; skipping exits this cycle:", err.message);
+      return;
     }
 
     console.log(`\n📊 CHECKING ${activePositions.size} ACTIVE POSITION(S)...`);
@@ -304,16 +423,30 @@ async function checkAndBookProfits() {
           continue;
         }
 
+        if (position.ltpUnavailable) {
+          continue;
+        }
+
         // Fetch current LTP
-        const currentLTP = await getLTP(position.instrument, position.exchange);
+        const ltpResult = await getLTP(position.instrument, position.exchange);
+        const currentLTP = ltpResult.ltp;
 
         if (!currentLTP || currentLTP <= 0) {
+          if (ltpResult.instrumentUnavailable) {
+            position.ltpUnavailable = true;
+            activePositions.set(orderId, position);
+            await Trade.updateOne({ orderId }, { ltp_unavailable: true });
+            console.error(`❌ Instrument unavailable for LTP; disabled quote tracking for ${orderId}`);
+            continue;
+          }
+
           const now = Date.now();
           const lastLtpAt = position.lastLtpAt || position.registeredAt.getTime();
           const staleForMs = now - lastLtpAt;
           console.log(`⚠️  Could not fetch valid LTP for ${position.instrument}`);
 
-          if (staleForMs >= MAX_LTP_STALE_MS) {
+          const hasUnconfiguredExit = position.targetPoints === null || position.stopLossPoints === null;
+          if (!hasUnconfiguredExit && staleForMs >= MAX_LTP_STALE_MS) {
             console.error(`❌ LTP stale for ${staleForMs}ms; forcing market exit for ${position.orderId}`);
             position.status = "BOOKING";
             activePositions.set(position.orderId, position);
@@ -337,9 +470,9 @@ async function checkAndBookProfits() {
         // Check if target is reached
         let exitReason = null;
 
-        const targetHit = position.side === "BUY"
+        const targetHit = position.targetPrice !== null && (position.side === "BUY"
           ? currentLTP >= position.targetPrice
-          : currentLTP <= position.targetPrice;
+          : currentLTP <= position.targetPrice);
         const stopLossHit = position.stopLossPrice !== null && (position.side === "BUY"
           ? currentLTP <= position.stopLossPrice
           : currentLTP >= position.stopLossPrice);
@@ -370,6 +503,8 @@ async function checkAndBookProfits() {
 
   } catch (err) {
     console.error("❌ Error in checkAndBookProfits:", err.message);
+  } finally {
+    isProfitCheckRunning = false;
   }
 }
 
@@ -466,6 +601,68 @@ function stopCleanupTimer() {
   }
 }
 
+function getSymbolBase(symbol) {
+  const text = String(symbol || "").trim().toUpperCase();
+  const compactMatch = text.match(/^([A-Z]+)/);
+  return compactMatch ? compactMatch[1] : text;
+}
+
+async function closePositionOnSignal(symbol, signalSide) {
+  const baseSymbol = getSymbolBase(symbol);
+  let closedCount = 0;
+
+  for (const [orderId, position] of activePositions) {
+    if (position.status !== "MONITORING") continue;
+
+    const positionBase = getSymbolBase(position.tradingSymbol);
+    const expectedClosingSide = position.side === "BUY" ? "SELL" : "BUY";
+    const hasUnconfiguredExit = position.targetPoints === null || position.stopLossPoints === null;
+
+    if (
+      positionBase === baseSymbol &&
+      String(signalSide).trim().toUpperCase() === expectedClosingSide &&
+      hasUnconfiguredExit
+    ) {
+      position.status = "BOOKED";
+      position.bookedAt = new Date();
+      position.exitReason = "SIGNAL";
+      activePositions.set(orderId, position);
+
+      await Trade.updateOne(
+        { orderId },
+        {
+          status: "CLOSED",
+          profit_booking_status: "BOOKED",
+          target_price: position.targetPrice,
+          stop_loss_price: position.stopLossPrice,
+          pnl: null,
+          exit_time: new Date(),
+          profit_booked: false,
+          exit_reason: "SIGNAL"
+        }
+      );
+
+      if (global.io) {
+        global.io.emit("profit_booked", {
+          orderId,
+          instrument: position.instrument,
+          entryPrice: position.entryPrice,
+          targetPrice: position.targetPrice,
+          points: position.targetPoints,
+          exitReason: "SIGNAL",
+          side: position.side,
+          quantity: position.quantity
+        });
+      }
+
+      closedCount++;
+      console.log(`✅ Closed position ${orderId} from opposite webhook signal`);
+    }
+  }
+
+  return closedCount;
+}
+
 module.exports = {
   registerPosition,
   restoreActivePositions,
@@ -476,5 +673,7 @@ module.exports = {
   clearBookedPositions,
   startCleanupTimer,
   stopCleanupTimer,
+  closePositionOnSignal,
+  reconcileBrokerPositions,
   activePositions
 };

@@ -25,7 +25,7 @@ async function run() {
 
   await handleWebhook({
     body: [{
-      TT: "BUY",
+      TT: "SELL",
       E: "NFO",
       TS: "NIFTY26oct23000PE",
       instrument_type: "",
@@ -41,10 +41,29 @@ async function run() {
 
   assert.strictEqual(response.statusCode, 200);
   assert.strictEqual(response.body, "✅ Signal processed");
-  assert.ok(capturedOrder, "valid signal should reach the order service");
   assert.strictEqual(capturedOrder.TS, "NIFTY26oct23000PE");
   assert.strictEqual(capturedOrder.target_points, null);
   assert.strictEqual(capturedOrder.stop_loss_points, null);
+
+  response.statusCode = 200;
+  delete response.body;
+  await handleWebhook({
+    body: [{
+      TT: "BUY",
+      TS: "NIFTY26oct23000PE",
+      Q: "1",
+      OT: "MARKET",
+      P: "NRML",
+      TP: 20,
+      SL: 10
+    }]
+  }, response);
+
+  assert.strictEqual(response.statusCode, 200);
+  assert.strictEqual(response.body, "✅ Signal processed");
+  assert.ok(capturedOrder, "valid signal should reach the order service");
+  assert.strictEqual(capturedOrder.target_points, 20);
+  assert.strictEqual(capturedOrder.stop_loss_points, 10);
 }
 
 run()

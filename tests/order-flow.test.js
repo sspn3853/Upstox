@@ -11,6 +11,7 @@ const originalGet = axios.get;
 const originalGetAccessToken = tokenManager.getAccessToken;
 const orderPayloads = [];
 let getCallCount = 0;
+let brokerNetQuantity = 25;
 
 async function run() {
   tokenManager.getAccessToken = () => "test-access-token";
@@ -28,6 +29,18 @@ async function run() {
   };
   axios.get = async (url) => {
     getCallCount += 1;
+
+    if (url.includes("short-term-positions")) {
+      return {
+        data: {
+          data: [{
+            instrument_token: "BCD_FO|2130280",
+            trading_symbol: "GBPINR 130 CE 14 AUG 26",
+            quantity: brokerNetQuantity
+          }]
+        }
+      };
+    }
 
     if (url.includes("retrieve-all")) {
       return {
@@ -109,6 +122,7 @@ async function run() {
     target_points: 20,
     stop_loss_points: 10
   });
+  brokerNetQuantity = -26;
   await profitBooking.checkAndBookProfits();
   assert.strictEqual(orderPayloads[2].quantity, 26);
   assert.strictEqual(orderPayloads[2].transaction_type, "BUY");

@@ -50,7 +50,7 @@ const { getPositions } = require("./positionService");
 const connectDB = require("./db");
 const Trade = require("./models/Trade");
 const { startTrading, stopTrading, isTradingEnabled } = require("./control");
-const { ensureLocalFile, startWeeklyInstrumentSync } = require("./instrumentStore");
+const { ensureLocalFile, startDailyInstrumentSync } = require("./instrumentStore");
 const { startProfitBooking, stopProfitBooking, getMonitoringStatus, startCleanupTimer, stopCleanupTimer } = require("./profitBooking");
 
 // ================= LOGIN =================
@@ -231,8 +231,8 @@ async function startServer() {
   await connectDB();
   loadToken();
   await ensureLocalFile();
-  startWeeklyInstrumentSync();
-  console.log("✅ Weekly instrument CSV refresh scheduled");
+  startDailyInstrumentSync();
+  console.log("✅ Daily instrument CSV refresh scheduled");
 
   server.on("error", (err) => {
     if (err && err.code === "EADDRINUSE") {
