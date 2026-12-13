@@ -74,6 +74,8 @@ async function run() {
   const manualTradeRecord = await Trade.findOne({ orderId: "MANUAL-CLOSE-1" });
   assert.strictEqual(manualTradeRecord.exit_reason, "MANUAL");
   assert.strictEqual(manualTradeRecord.status, "CLOSED");
+  await profitBooking.checkAndBookProfits();
+  assert.strictEqual(brokerPositionRequests, 1, "booked positions should not trigger further broker polling");
 
   const unavailableTrade = await Trade.create({
     orderId: "UNAVAILABLE-LTP-1",

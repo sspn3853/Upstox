@@ -394,7 +394,10 @@ async function checkAndBookProfits() {
   isProfitCheckRunning = true;
 
   try {
-    if (activePositions.size === 0) {
+    const monitoringPositions = Array.from(activePositions.values())
+      .filter((position) => position.status === "MONITORING");
+
+    if (monitoringPositions.length === 0) {
       return; // No active positions
     }
 
@@ -405,7 +408,7 @@ async function checkAndBookProfits() {
       return;
     }
 
-    console.log(`\n📊 CHECKING ${activePositions.size} ACTIVE POSITION(S)...`);
+    console.log(`\n📊 CHECKING ${monitoringPositions.length} ACTIVE POSITION(S)...`);
 
     for (const [orderId, position] of activePositions) {
       try {
@@ -419,7 +422,6 @@ async function checkAndBookProfits() {
 
         // Skip if already booked or failed
         if (position.status !== "MONITORING") {
-          console.log(`⏭️  Skipping ${orderId} - Status: ${position.status}`);
           continue;
         }
 
